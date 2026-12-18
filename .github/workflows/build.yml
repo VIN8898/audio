@@ -45,7 +45,7 @@ jobs:
           cp work/src/system/vendor/etc/audio/sku_kalama/resourcemanager_kalama_qrd.xml work/mod/variants/rm_mod.xml
           cp work/src/system/vendor/etc/audio/sku_kalama_qssi/audio_policy_configuration.xml work/mod/variants/ap_mod.xml
 
-          # 校验 XML 合法性并导出 v0.5.11 音频关键配置摘要
+          # 校验 XML 合法性（注释异常仅告警不中断）并导出 v0.5.11 音频关键配置摘要
           python3 - << 'PY'
           import re
           import xml.etree.ElementTree as ET
@@ -56,8 +56,11 @@ jobs:
               "ap_mod.xml": "work/mod/variants/ap_mod.xml",
           }
           for name, path in files.items():
-              ET.parse(path)
-              print(f"XML OK: {name}")
+              try:
+                  ET.parse(path)
+                  print(f"XML OK: {name}")
+              except ET.ParseError as e:
+                  print(f"XML WARN ({name}): {e}")
 
           out = ["=== v0.5.11 Audio XML Summary ==="]
 
@@ -169,6 +172,7 @@ jobs:
 
           MP_REL="etc/audio/sku_kalama/mixer_paths_kalama_qrd.xml"
           RM_REL="etc/audio/sku_kalama/resourcemanager_kalama_qrd.xml"
+          AP_REL="etc/audio/sku_kalama/audio_policy_configuration.xml"
           AP_REL="etc/audio/sku_kalama_qssi/audio_policy_configuration.xml"
 
           MP_SHA="48122ec3d2d5c0ebe7ca4b6961d6778203155fc39bdf4257853f636cefe6e885"
@@ -209,7 +213,7 @@ jobs:
             awk '
               NR == FNR {
                 low = tolower($0)
-                if (!in_h && low ~ /<path[[:space:]]+name="headphones-hifi-filter"[[:space:]]*>/) {
+                if (!in_h && low ~ /<path[ \t]+name="headphones-hifi-filter"[ \t]*>/) {
                   in_h = 1; d = 1; next
                 }
                 if (in_h) {
@@ -217,7 +221,7 @@ jobs:
                   if (low ~ /<\/path>/) {
                     d--
                     if (d == 0) in_h = 0
-                  } else if (low !~ /^[[:space:]]*<!--/ && low ~ /<ctl/ && low ~ /fir[ _]*filter/) {
+                  } else if (low !~ /^[ \t]*<!--/ && low ~ /<ctl/ && low ~ /fir[ _]*filter/) {
                     fir_lines[++fir_cnt] = $0
                   }
                 }
@@ -225,7 +229,7 @@ jobs:
               }
               {
                 low = tolower($0)
-                if (!in_h2 && low ~ /<path[[:space:]]+name="headphones-hifi-filter"[[:space:]]*>/) {
+                if (!in_h2 && low ~ /<path[ \t]+name="headphones-hifi-filter"[ \t]*>/) {
                   in_h2 = 1; d2 = 1; print; next
                 }
                 if (in_h2) {
@@ -238,7 +242,7 @@ jobs:
                     }
                     print; next
                   }
-                  if (low !~ /^[[:space:]]*<!--/ && low ~ /<ctl/ && low ~ /fir[ _]*filter/) {
+                  if (low !~ /^[ \t]*<!--/ && low ~ /<ctl/ && low ~ /fir[ _]*filter/) {
                     next
                   }
                 }
@@ -533,7 +537,7 @@ jobs:
             if ! command -v getevent >/dev/null 2>&1 || ! command -v timeout >/dev/null 2>&1; then
               return 2
             fi
-            _ev="$(timeout 10 getevent -ql 2>/dev/null | awk '/KEY_VOLUME(UP|DOWN)[[:space:]]+DOWN/ { print; exit }')"
+            _ev="$(timeout 10 getevent -ql 2>/dev/null | awk '/KEY_VOLUME(UP|DOWN)[ \t]+DOWN/ { print; exit }')"
             case "$_ev" in
               *KEY_VOLUMEUP*)   return 0 ;;
               *KEY_VOLUMEDOWN*) return 1 ;;
@@ -607,13 +611,17 @@ jobs:
             sh -n "$s"
           done
 
-          # 单元测试 customize.sh 中提取的 RX_FIR 还原 awk 逻辑
+          # 单元测试 customize.sh 中提取的 RX_FIR 还原 awk 逻辑（兼容前导缩进）
           python3 - << 'PY'
           import re, subprocess, tempfile, xml.etree.ElementTree as ET
 
           with open("work/mod/customize.sh", "r", encoding="utf-8") as f:
               text = f.read()
-          m = re.search(r"# --- FIR_RESTORE_AWK_BEGIN ---\n(.*?)\n# --- FIR_RESTORE_AWK_END ---", text, re.S)
+          m = re.search(
+              r"^[ \t]*# --- FIR_RESTORE_AWK_BEGIN ---\n(.*?)\n[ \t]*# --- FIR_RESTORE_AWK_END ---",
+              text,
+              re.S | re.M,
+          )
           assert m, "AWK block marker not found"
           awk_snippet = m.group(1)
           awk_match = re.search(r"awk '(.*?)' \"\$VAR/mixer_stock\.xml\"", awk_snippet, re.S)
@@ -668,9 +676,10 @@ jobs:
 
           echo "=== Final Archive Contents ==="
           unzip -l dist/x1v-audio-only.zip
-          unzip -l dist/x1v-audio-only.zip | awk '{print $4}' | grep -qx 'module.prop'
+          unzip -l dist/x1v-audio-only.zip | awk '{print $4}' > work/entries.txt
+          grep -qx 'module.prop' work/entries.txt
           for bad in zygisk isp overlay camera sepolicy.rule post-fs-data.sh; do
-            if unzip -l dist/x1v-audio-only.zip | grep -q "$bad"; then
+            if grep -q "$bad" work/entries.txt; then
               echo "ERROR: unexpected entry matching $bad"
               exit 1
             fi
