@@ -1,0 +1,684 @@
+name: Build X1V Audio Only (Single FIR Switch)
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build-audio-only:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Fetch v0.5.11 audio XMLs and build single-switch module
+        run: |
+          set -euo pipefail
+          mkdir -p dist work/src work/mod/variants
+
+          python3 - << 'PY'
+          import json, os, sys, urllib.request
+
+          url = "https://api.github.com/repos/ryncsn/xperia-1-v-infinity/releases/tags/v0.5.11"
+          req = urllib.request.Request(url, headers={
+              "Accept": "application/vnd.github+json",
+              "User-Agent": "x1v-audio-only-builder",
+              "Authorization": f"Bearer {os.environ['GH_TOKEN']}",
+          })
+          with urllib.request.urlopen(req, timeout=30) as resp:
+              data = json.loads(resp.read().decode("utf-8"))
+
+          match = next((a for a in data.get("assets", []) if a.get("name") == "x1v-inf-core-v0.5.11.zip"), None)
+          if not match:
+              print("Asset not found:", [a.get("name") for a in data.get("assets", [])], file=sys.stderr)
+              sys.exit(1)
+
+          dl_req = urllib.request.Request(match["browser_download_url"], headers={"User-Agent": "x1v-audio-only-builder"})
+          with urllib.request.urlopen(dl_req, timeout=120) as resp, open("work/orig.zip", "wb") as f:
+              f.write(resp.read())
+          PY
+
+          unzip -q work/orig.zip -d work/src
+
+          # 仅提取 3 份音频 XML 到 variants/（不放入 system/vendor，避免 overlayfs lowerdir 冲突）
+          cp work/src/system/vendor/etc/audio/sku_kalama/mixer_paths_kalama_qrd.xml work/mod/variants/mixer_mod_nofir.xml
+          cp work/src/system/vendor/etc/audio/sku_kalama/resourcemanager_kalama_qrd.xml work/mod/variants/rm_mod.xml
+          cp work/src/system/vendor/etc/audio/sku_kalama_qssi/audio_policy_configuration.xml work/mod/variants/ap_mod.xml
+
+          # 校验 XML 合法性并导出 v0.5.11 音频关键配置摘要
+          python3 - << 'PY'
+          import re
+          import xml.etree.ElementTree as ET
+
+          files = {
+              "mixer_mod_nofir.xml": "work/mod/variants/mixer_mod_nofir.xml",
+              "rm_mod.xml": "work/mod/variants/rm_mod.xml",
+              "ap_mod.xml": "work/mod/variants/ap_mod.xml",
+          }
+          for name, path in files.items():
+              ET.parse(path)
+              print(f"XML OK: {name}")
+
+          out = ["=== v0.5.11 Audio XML Summary ==="]
+
+          with open(files["rm_mod.xml"], "r", encoding="utf-8", errors="replace") as f:
+              rm_lines = f.read().splitlines()
+          out.append("\n--- resourcemanager_kalama_qrd.xml (hifi) ---")
+          for i, line in enumerate(rm_lines, 1):
+              if "hifi" in line.lower():
+                  out.append(f"{i}: {line}")
+
+          with open(files["mixer_mod_nofir.xml"], "r", encoding="utf-8", errors="replace") as f:
+              mx_lines = f.read().splitlines()
+          out.append("\n--- mixer_paths_kalama_qrd.xml (headphones-hifi-filter block) ---")
+          in_blk = False
+          depth = 0
+          for i, line in enumerate(mx_lines, 1):
+              if not in_blk and re.search(r'<path\s+name="headphones-hifi-filter"\s*>', line):
+                  in_blk = True
+                  depth = 1
+                  out.append(f"{i}: {line}")
+                  continue
+              if in_blk:
+                  out.append(f"{i}: {line}")
+                  if "<path" in line and "/>" not in line and "</path>" not in line:
+                      depth += 1
+                  if "</path>" in line:
+                      depth -= 1
+                      if depth <= 0:
+                          in_blk = False
+
+          out.append("\n--- mixer_paths_kalama_qrd.xml (FIR / HPH / CLS_H / Digital Volume) ---")
+          pat = re.compile(r"fir[ _]*filter|hph[lr]|cls_h|rx[0-9_ ]*digital volume", re.I)
+          hits = [f"{i}: {line}" for i, line in enumerate(mx_lines, 1) if pat.search(line)]
+          out.extend(hits[:80])
+          if len(hits) > 80:
+              out.append(f"... ({len(hits) - 80} more lines truncated)")
+
+          with open(files["ap_mod.xml"], "r", encoding="utf-8", errors="replace") as f:
+              ap_lines = f.read().splitlines()
+          out.append("\n--- audio_policy_configuration.xml (deep_buffer mixPort) ---")
+          in_db = False
+          for i, line in enumerate(ap_lines, 1):
+              if not in_db and "deep_buffer" in line and "<mixPort" in line:
+                  in_db = True
+                  out.append(f"{i}: {line}")
+                  continue
+              if in_db:
+                  out.append(f"{i}: {line}")
+                  if "</mixPort>" in line:
+                      in_db = False
+
+          with open("dist/v0511-audio-summary.txt", "w", encoding="utf-8") as f:
+              f.write("\n".join(out) + "\n")
+          print("Wrote dist/v0511-audio-summary.txt")
+          PY
+
+          cat << 'EOF' > work/mod/module.prop
+          id=x1v_audio_only
+          name=X1V Wired Hi-Fi Audio Only
+          version=v1.0.2
+          versionCode=102
+          author=Vincent
+          description=Standalone 3.5mm Hi-Fi audio module (hifi_filter, 24/32-bit deep_buffer, resampler=7, safemedia=false) with a single instant RX_FIR Filter switch (default OFF, no soft reboot). Zero Zygisk, zero overlayfs mounts.
+          EOF
+
+          cat << 'EOF' > work/mod/system.prop
+          af.resampler.quality=7
+          audio.safemedia.force=false
+          EOF
+
+          cat << 'EOF' > work/mod/config.conf
+          # Xperia 1 V 独立音频模块配置（修改后点击 KernelSU Action 即时生效，无需软重启）
+          # RX_FIR 数字滤波开关（搭配 hifi_filter=true 使用）:
+          #   0=关闭（默认，去掉 RX_FIR Filter=ON，即 v0.5.11 原样直白）
+          #   1=开启（保留原厂 RX_FIR Filter=ON，方便随时切换对比听感）
+          RX_FIR_FILTER=0
+          EOF
+
+          cat << 'EOF' > work/mod/customize.sh
+          #!/system/bin/sh
+          _ok=
+          for _d in "$(getprop ro.product.vendor.device)" "$(getprop ro.product.odm.device)" "$(getprop ro.product.device)"; do
+            case "$_d" in XQ-DQ*|pdx234|SO-51D|SOG10|A301SO) _ok=1 ;; esac
+          done
+          [ -n "$_ok" ] || abort "! Unsupported device ($(getprop ro.product.device)); only for Sony Xperia 1 V."
+
+          VAR="$MODPATH/variants"
+          PREV="/data/adb/modules/x1v_audio_only"
+          DIFF_OUT="$MODPATH/audio_diff.txt"
+
+          # 仅当旧配置已是单开关格式时保留用户选择；旧 5 开关 / 2 开关版重置为默认 RX_FIR_FILTER=0
+          if [ -f "$PREV/config.conf" ] &&
+             grep -q '^RX_FIR_FILTER=' "$PREV/config.conf" &&
+             ! grep -qE '^(AUDIO_MASTER|HIFI_FILTER|DEEP_BUFFER_HIFI|RESAMPLER_QUALITY_7|DISABLE_SAFE_MEDIA)=' "$PREV/config.conf"; then
+            cp "$PREV/config.conf" "$MODPATH/config.conf"
+            ui_print "- Preserved existing RX_FIR_FILTER config.conf."
+          fi
+
+          # 通过非递归 bind mount 读取真实原厂 /vendor
+          V=/vendor
+          MNT="${TMPDIR:-/dev}/x1v_audio_vendor_$$"
+          if mkdir -p "$MNT" && mount -o bind /vendor "$MNT" && [ -r "$MNT/build.prop" ]; then
+            V="$MNT"
+          else
+            umount "$MNT" 2>/dev/null; rmdir "$MNT" 2>/dev/null; MNT=
+          fi
+
+          sha() { sha256sum "$1" 2>/dev/null | cut -d' ' -f1; }
+
+          MP_REL="etc/audio/sku_kalama/mixer_paths_kalama_qrd.xml"
+          RM_REL="etc/audio/sku_kalama/resourcemanager_kalama_qrd.xml"
+          AP_REL="etc/audio/sku_kalama_qssi/audio_policy_configuration.xml"
+
+          MP_SHA="48122ec3d2d5c0ebe7ca4b6961d6778203155fc39bdf4257853f636cefe6e885"
+          RM_SHA="f8401cf3a971eec3b23e97a076820276bc22c8bc74cf9e9863e798a3d69564f2"
+          AP_SHA="b07ca4520a8fd4f86a1e48c8ea97bb43c971356c22aa042aac524047e814234a"
+
+          resolve_stock() {
+            _rel="$1"
+            _expect="$2"
+            _prev_bak="$3"
+            _out="$4"
+            if [ "$(sha "$V/$_rel")" = "$_expect" ]; then
+              cp "$V/$_rel" "$_out" && return 0
+            fi
+            if [ -f "$_prev_bak" ] && [ "$(sha "$_prev_bak")" = "$_expect" ]; then
+              cp "$_prev_bak" "$_out" && return 0
+            fi
+            return 1
+          }
+
+          {
+            echo "=== X1V Audio Diff Report ($(getprop ro.build.display.id)) ==="
+            echo "stock_mixer_sha=$(sha "$V/$MP_REL")"
+            echo "stock_rm_sha=$(sha "$V/$RM_REL")"
+            echo "stock_ap_sha=$(sha "$V/$AP_REL")"
+          } > "$DIFF_OUT"
+
+          AUDIO_PAIR_READY=0
+          FIR_VARIANT_READY=0
+          AP_READY=0
+
+          if resolve_stock "$MP_REL" "$MP_SHA" "$PREV/variants/mixer_stock.xml" "$VAR/mixer_stock.xml" &&
+             resolve_stock "$RM_REL" "$RM_SHA" "$PREV/variants/rm_stock.xml" "$VAR/rm_stock.xml"; then
+            AUDIO_PAIR_READY=1
+            ui_print "- Verified stock mixer_paths + resourcemanager pair (67.2.A.3.178 match)."
+
+            # --- FIR_RESTORE_AWK_BEGIN ---
+            awk '
+              NR == FNR {
+                low = tolower($0)
+                if (!in_h && low ~ /<path[[:space:]]+name="headphones-hifi-filter"[[:space:]]*>/) {
+                  in_h = 1; d = 1; next
+                }
+                if (in_h) {
+                  if (low ~ /<path/ && $0 !~ /\/>/ && low !~ /<\/path>/) d++
+                  if (low ~ /<\/path>/) {
+                    d--
+                    if (d == 0) in_h = 0
+                  } else if (low !~ /^[[:space:]]*<!--/ && low ~ /<ctl/ && low ~ /fir[ _]*filter/) {
+                    fir_lines[++fir_cnt] = $0
+                  }
+                }
+                next
+              }
+              {
+                low = tolower($0)
+                if (!in_h2 && low ~ /<path[[:space:]]+name="headphones-hifi-filter"[[:space:]]*>/) {
+                  in_h2 = 1; d2 = 1; print; next
+                }
+                if (in_h2) {
+                  if (low ~ /<path/ && $0 !~ /\/>/ && low !~ /<\/path>/) d2++
+                  if (low ~ /<\/path>/) {
+                    d2--
+                    if (d2 == 0) {
+                      for (i = 1; i <= fir_cnt; i++) print fir_lines[i]
+                      in_h2 = 0
+                    }
+                    print; next
+                  }
+                  if (low !~ /^[[:space:]]*<!--/ && low ~ /<ctl/ && low ~ /fir[ _]*filter/) {
+                    next
+                  }
+                }
+                print
+              }
+              END {
+                if (fir_cnt == 0) exit 3
+              }
+            ' "$VAR/mixer_stock.xml" "$VAR/mixer_mod_nofir.xml" > "$VAR/mixer_mod_fir.xml"
+            _awk_rc=$?
+            # --- FIR_RESTORE_AWK_END ---
+
+            if [ "$_awk_rc" = "0" ] && [ -s "$VAR/mixer_mod_fir.xml" ]; then
+              _po="$(grep -c '<path' "$VAR/mixer_mod_nofir.xml" || true)"
+              _pn="$(grep -c '<path' "$VAR/mixer_mod_fir.xml" || true)"
+              _co="$(grep -c '</path>' "$VAR/mixer_mod_nofir.xml" || true)"
+              _cn="$(grep -c '</path>' "$VAR/mixer_mod_fir.xml" || true)"
+              if [ "$_po" = "$_pn" ] && [ "$_co" = "$_cn" ]; then
+                FIR_VARIANT_READY=1
+                ui_print "- Built optional RX_FIR Filter ON variant (mixer_mod_fir.xml)."
+              else
+                rm -f "$VAR/mixer_mod_fir.xml"
+                ui_print "! RX_FIR variant tag check failed; keeping filter OFF only."
+              fi
+            else
+              rm -f "$VAR/mixer_mod_fir.xml"
+              ui_print "! No RX_FIR Filter ctl found inside stock headphones-hifi-filter (rc=$_awk_rc); check audio_diff.txt."
+            fi
+
+            if command -v diff >/dev/null 2>&1; then
+              {
+                echo ""
+                echo "=== diff: stock resourcemanager vs mod ==="
+                diff -u "$VAR/rm_stock.xml" "$VAR/rm_mod.xml" || true
+                echo ""
+                echo "=== diff: stock mixer_paths vs mod (no FIR) ==="
+                diff -u "$VAR/mixer_stock.xml" "$VAR/mixer_mod_nofir.xml" || true
+                if [ "$FIR_VARIANT_READY" = "1" ]; then
+                  echo ""
+                  echo "=== diff: mod (no FIR) vs mod (FIR restored) ==="
+                  diff -u "$VAR/mixer_mod_nofir.xml" "$VAR/mixer_mod_fir.xml" || true
+                fi
+              } >> "$DIFF_OUT"
+            fi
+          else
+            rm -f "$VAR/mixer_stock.xml" "$VAR/rm_stock.xml" "$VAR/mixer_mod_nofir.xml" "$VAR/rm_mod.xml"
+            ui_print "! Stock mixer_paths/resourcemanager differ from 67.2.A.3.178; keeping stock pair."
+          fi
+
+          if resolve_stock "$AP_REL" "$AP_SHA" "$PREV/variants/ap_stock.xml" "$VAR/ap_stock.xml"; then
+            AP_READY=1
+            ui_print "- Verified stock audio_policy_configuration.xml (67.2.A.3.178 match)."
+            if command -v diff >/dev/null 2>&1; then
+              {
+                echo ""
+                echo "=== diff: stock audio_policy vs mod ==="
+                diff -u "$VAR/ap_stock.xml" "$VAR/ap_mod.xml" || true
+              } >> "$DIFF_OUT"
+            fi
+          else
+            rm -f "$VAR/ap_stock.xml" "$VAR/ap_mod.xml"
+            ui_print "! Stock audio_policy_configuration.xml differs from 67.2.A.3.178; keeping stock."
+          fi
+
+          if [ -n "$MNT" ]; then
+            umount "$MNT" 2>/dev/null || umount -l "$MNT" 2>/dev/null
+            rmdir "$MNT" 2>/dev/null
+          fi
+
+          {
+            echo "AUDIO_PAIR_READY=$AUDIO_PAIR_READY"
+            echo "FIR_VARIANT_READY=$FIR_VARIANT_READY"
+            echo "AP_READY=$AP_READY"
+          } > "$MODPATH/state.conf"
+
+          [ -d /sdcard/Download ] && cp -f "$DIFF_OUT" /sdcard/Download/x1v_audio_diff.txt 2>/dev/null || true
+
+          set_perm_recursive "$MODPATH/variants" 0 0 0755 0644 u:object_r:vendor_configs_file:s0
+          set_perm "$MODPATH/apply_audio.sh" 0 0 0755
+          set_perm "$MODPATH/action.sh" 0 0 0755
+          set_perm "$MODPATH/service.sh" 0 0 0755
+          set_perm "$MODPATH/uninstall.sh" 0 0 0755
+          set_perm "$MODPATH/config.conf" 0 0 0644
+          set_perm "$MODPATH/state.conf" 0 0 0644
+          set_perm "$MODPATH/system.prop" 0 0 0644
+
+          ui_print "- Diff report saved to /sdcard/Download/x1v_audio_diff.txt (and module dir)."
+          ui_print "- Default: Hi-Fi path ON + RX_FIR Filter OFF. Lower volume before first test!"
+          ui_print "- Tip: Tap KSU Action anytime to toggle RX_FIR Filter (no soft reboot needed)."
+          EOF
+
+          cat << 'EOF' > work/mod/apply_audio.sh
+          #!/system/bin/sh
+          MODDIR=${0%/*}
+          BOOT_MODE=0
+          [ "${1:-}" = "--boot" ] && BOOT_MODE=1
+
+          LOG="$MODDIR/audio_status.log"
+          VAR="$MODDIR/variants"
+          ACT="$MODDIR/active"
+
+          MP_DST="/vendor/etc/audio/sku_kalama/mixer_paths_kalama_qrd.xml"
+          RM_DST="/vendor/etc/audio/sku_kalama/resourcemanager_kalama_qrd.xml"
+          AP_DST="/vendor/etc/audio/sku_kalama_qssi/audio_policy_configuration.xml"
+
+          # 默认：RX_FIR 数字滤波关闭（v0.5.11 原样直白版，配合 hifi_filter=true）
+          RX_FIR_FILTER=0
+          [ -f "$MODDIR/config.conf" ] && . "$MODDIR/config.conf"
+
+          AUDIO_PAIR_READY=0
+          FIR_VARIANT_READY=0
+          AP_READY=0
+          [ -f "$MODDIR/state.conf" ] && . "$MODDIR/state.conf"
+
+          gns() {
+            if command -v nsenter >/dev/null 2>&1 && [ -r /proc/1/ns/mnt ]; then
+              nsenter -t 1 -m -- "$@"
+            else
+              "$@"
+            fi
+          }
+
+          rp() {
+            if command -v resetprop >/dev/null 2>&1; then
+              resetprop "$@"
+            elif [ -x /data/adb/ksu/bin/resetprop ]; then
+              /data/adb/ksu/bin/resetprop "$@"
+            elif [ -x /data/adb/magisk/magisk ]; then
+              /data/adb/magisk/magisk resetprop "$@"
+            fi
+          }
+
+          is_mounted() {
+            _mt="/proc/1/mounts"
+            [ -r "$_mt" ] || _mt="/proc/mounts"
+            awk -v t="$1" '$2 == t { f = 1 } END { exit !f }' "$_mt"
+          }
+
+          gsha() {
+            if [ -r "/proc/1/root$1" ]; then
+              sha256sum "/proc/1/root$1" 2>/dev/null | cut -d' ' -f1
+            else
+              gns sha256sum "$1" 2>/dev/null | cut -d' ' -f1
+            fi
+          }
+
+          mount_file() {
+            _src="$1"
+            _dst="$2"
+            _act="$ACT/${_dst##*/}"
+            [ -f "$_src" ] || return 2
+            _want="$(sha256sum "$_src" 2>/dev/null | cut -d' ' -f1)"
+            _cur="$(gsha "$_dst")"
+            if is_mounted "$_dst" && [ "$_cur" = "$_want" ]; then
+              return 1
+            fi
+            while is_mounted "$_dst"; do
+              gns umount "$_dst" 2>/dev/null || gns umount -l "$_dst" 2>/dev/null || break
+            done
+            mkdir -p "$ACT"
+            cp "$_src" "$_act.tmp" || return 2
+            chown 0:0 "$_act.tmp" 2>/dev/null || true
+            chmod 0644 "$_act.tmp" 2>/dev/null || true
+            chcon u:object_r:vendor_configs_file:s0 "$_act.tmp" 2>/dev/null || true
+            mv -f "$_act.tmp" "$_act" || return 2
+            gns mount -o bind "$_act" "$_dst" || return 2
+            gns mount -o remount,bind,ro "$_dst" 2>/dev/null || true
+            return 0
+          }
+
+          unmount_file() {
+            _dst="$1"
+            if ! is_mounted "$_dst"; then
+              return 1
+            fi
+            while is_mounted "$_dst"; do
+              gns umount "$_dst" 2>/dev/null || gns umount -l "$_dst" 2>/dev/null || break
+            done
+            return 0
+          }
+
+          CHANGED=0
+          EFFECTIVE_FIR="$RX_FIR_FILTER"
+          MSG=""
+
+          # 1) mixer_paths + resourcemanager（成对挂载）
+          if [ "$AUDIO_PAIR_READY" = "1" ]; then
+            if [ "$RX_FIR_FILTER" = "1" ]; then
+              if [ "$FIR_VARIANT_READY" = "1" ] && [ -f "$VAR/mixer_mod_fir.xml" ]; then
+                MX_SRC="$VAR/mixer_mod_fir.xml"
+              else
+                MSG="${MSG}注意: 未生成保留 RX_FIR 变体，自动回退为关闭滤波版（v0.5.11 直白）。\n"
+                MX_SRC="$VAR/mixer_mod_nofir.xml"
+                EFFECTIVE_FIR=0
+              fi
+            else
+              MX_SRC="$VAR/mixer_mod_nofir.xml"
+            fi
+            mount_file "$MX_SRC" "$MP_DST"; _r1=$?
+            mount_file "$VAR/rm_mod.xml" "$RM_DST"; _r2=$?
+            if [ "$_r1" = "0" ] || [ "$_r2" = "0" ]; then CHANGED=1; fi
+            if [ "$_r1" = "2" ] || [ "$_r2" = "2" ]; then MSG="${MSG}错误: Hi-Fi 通路 XML 挂载失败。\n"; fi
+          else
+            MSG="${MSG}跳过: 原厂 mixer_paths/resourcemanager 哈希不匹配。\n"
+            unmount_file "$MP_DST"; _r1=$?
+            unmount_file "$RM_DST"; _r2=$?
+            if [ "$_r1" = "0" ] || [ "$_r2" = "0" ]; then CHANGED=1; fi
+          fi
+
+          # 2) audio_policy_configuration (deep_buffer 24/32-bit)
+          if [ "$AP_READY" = "1" ]; then
+            mount_file "$VAR/ap_mod.xml" "$AP_DST"; _r3=$?
+            [ "$_r3" = "0" ] && CHANGED=1
+            [ "$_r3" = "2" ] && MSG="${MSG}错误: audio_policy_configuration.xml 挂载失败。\n"
+          else
+            MSG="${MSG}跳过: 原厂 audio_policy 哈希不匹配。\n"
+            unmount_file "$AP_DST"; _r3=$?
+            [ "$_r3" = "0" ] && CHANGED=1
+          fi
+
+          # 3) 兜底确保 af.resampler.quality=7 已生效
+          if [ "$(getprop af.resampler.quality)" != "7" ]; then
+            rp af.resampler.quality 7 2>/dev/null || true
+            CHANGED=1
+          fi
+
+          # 仅在挂载或重采样属性变化时重载音频 HAL 与 audioserver（无需软重启）
+          HAL_INFO="unchanged"
+          AS_INFO="unchanged"
+          if [ "$CHANGED" = "1" ]; then
+            HAL_OLD="$(ps -A -o PID,ARGS 2>/dev/null | awk 'NR>1 && $2 ~ /audiohalservice|hardware\.audio|audio\.service/ {print $1}')"
+            AS_OLD="$(pidof audioserver 2>/dev/null)"
+            [ -n "$HAL_OLD" ] && kill $HAL_OLD 2>/dev/null
+            sleep 2
+            [ -n "$AS_OLD" ] && kill $AS_OLD 2>/dev/null
+            sleep 3
+            HAL_NEW="$(ps -A -o PID,ARGS 2>/dev/null | awk 'NR>1 && $2 ~ /audiohalservice|hardware\.audio|audio\.service/ {print $1}')"
+            AS_NEW="$(pidof audioserver 2>/dev/null)"
+            HAL_INFO="${HAL_OLD:-none} -> ${HAL_NEW:-none}"
+            AS_INFO="${AS_OLD:-none} -> ${AS_NEW:-none}"
+          fi
+
+          AS_CUR="$(pidof audioserver 2>/dev/null | awk '{print $1}')"
+          {
+            echo "=== X1V Audio Status ($(date '+%Y-%m-%d %H:%M:%S')) ==="
+            echo "mode=$( [ "$BOOT_MODE" = "1" ] && echo boot || echo manual )"
+            echo "hifi_pair_ready=$AUDIO_PAIR_READY ap_ready=$AP_READY"
+            echo "RX_FIR_FILTER=$EFFECTIVE_FIR (configured=$RX_FIR_FILTER fir_ready=$FIR_VARIANT_READY)"
+            echo "live_resampler=$(getprop af.resampler.quality)"
+            echo "live_safemedia=$(getprop audio.safemedia.force)"
+            echo "changed=$CHANGED"
+            echo "audio_hal_pid=$HAL_INFO"
+            echo "audioserver_pid=$AS_INFO"
+            if [ -n "$AS_CUR" ] && [ -d "/proc/$AS_CUR/root/vendor/etc/audio" ]; then
+              echo "as_mixer_sha=$(sha256sum "/proc/$AS_CUR/root$MP_DST" 2>/dev/null | cut -d' ' -f1)"
+              echo "as_rm_sha=$(sha256sum "/proc/$AS_CUR/root$RM_DST" 2>/dev/null | cut -d' ' -f1)"
+              echo "as_ap_sha=$(sha256sum "/proc/$AS_CUR/root$AP_DST" 2>/dev/null | cut -d' ' -f1)"
+            fi
+            [ -n "$MSG" ] && printf "%b" "$MSG"
+          } > "$LOG"
+
+          cat "$LOG"
+          exit 0
+          EOF
+
+          cat << 'EOF' > work/mod/action.sh
+          #!/system/bin/sh
+          MODDIR=${0%/*}
+          CFG="$MODDIR/config.conf"
+          RX_FIR_FILTER=0
+          [ -f "$CFG" ] && . "$CFG"
+          [ -f "$MODDIR/state.conf" ] && . "$MODDIR/state.conf"
+
+          if [ "${RX_FIR_FILTER:-0}" = "1" ]; then
+            CUR_DESC="1 (开启：保留原厂 RX_FIR Filter=ON)"
+            NEXT_FIR=0
+            NEXT_DESC="0 (关闭：去掉 RX_FIR Filter=ON，v0.5.11 直白版)"
+          else
+            CUR_DESC="0 (关闭：去掉 RX_FIR Filter=ON，默认直白版)"
+            NEXT_FIR=1
+            NEXT_DESC="1 (开启：保留原厂 RX_FIR Filter=ON)"
+          fi
+
+          echo "========================================"
+          echo "X1V 有线 Hi-Fi 数字滤波开关（无需软重启）"
+          echo "当前状态: $CUR_DESC"
+          echo "原厂滤波变体可用: ${FIR_VARIANT_READY:-0}"
+          echo "========================================"
+
+          # 返回值: 0=音量+, 1=音量-, 2=超时或不可用
+          key_choice() {
+            if ! command -v getevent >/dev/null 2>&1 || ! command -v timeout >/dev/null 2>&1; then
+              return 2
+            fi
+            _ev="$(timeout 10 getevent -ql 2>/dev/null | awk '/KEY_VOLUME(UP|DOWN)[[:space:]]+DOWN/ { print; exit }')"
+            case "$_ev" in
+              *KEY_VOLUMEUP*)   return 0 ;;
+              *KEY_VOLUMEDOWN*) return 1 ;;
+              *)                return 2 ;;
+            esac
+          }
+
+          echo "[音量+] 切换为 -> $NEXT_DESC"
+          echo "[音量-] 保持当前并重新应用（10秒无操作默认执行此项）"
+          key_choice
+          _ans=$?
+
+          if [ "$_ans" = "0" ]; then
+            if [ "$NEXT_FIR" = "1" ] && [ "${FIR_VARIANT_READY:-0}" != "1" ]; then
+              echo ""
+              echo "提示: 未能生成原厂 RX_FIR 变体，保持关闭状态 (0)。"
+              NEXT_FIR=0
+            fi
+            cat << CONF > "$CFG"
+          # Xperia 1 V 独立音频模块配置（修改后点击 KernelSU Action 即时生效，无需软重启）
+          RX_FIR_FILTER=$NEXT_FIR
+          CONF
+            echo ""
+            echo "已切换为 RX_FIR_FILTER=$NEXT_FIR，正在重载音频服务..."
+          else
+            echo ""
+            echo "保持 RX_FIR_FILTER=${RX_FIR_FILTER:-0}，正在检查并应用..."
+          fi
+
+          sh "$MODDIR/apply_audio.sh"
+          EOF
+
+          cat << 'EOF' > work/mod/service.sh
+          #!/system/bin/sh
+          MODDIR=${0%/*}
+
+          wait_prop() {
+            _n=0
+            until [ "$(getprop "$1")" = "$2" ]; do
+              [ $((_n += 1)) -gt "$3" ] && return 1
+              sleep 5
+            done
+          }
+
+          (
+            wait_prop sys.boot_completed 1 60 || exit 0
+            sleep 3
+            sh "$MODDIR/apply_audio.sh" --boot
+          ) </dev/null >/dev/null 2>&1 &
+
+          exit 0
+          EOF
+
+          cat << 'EOF' > work/mod/uninstall.sh
+          #!/system/bin/sh
+          for _dst in \
+            /vendor/etc/audio/sku_kalama/mixer_paths_kalama_qrd.xml \
+            /vendor/etc/audio/sku_kalama/resourcemanager_kalama_qrd.xml \
+            /vendor/etc/audio/sku_kalama_qssi/audio_policy_configuration.xml; do
+            if command -v nsenter >/dev/null 2>&1 && [ -r /proc/1/ns/mnt ]; then
+              nsenter -t 1 -m -- umount "$_dst" 2>/dev/null || nsenter -t 1 -m -- umount -l "$_dst" 2>/dev/null || true
+            else
+              umount "$_dst" 2>/dev/null || umount -l "$_dst" 2>/dev/null || true
+            fi
+          done
+          exit 0
+          EOF
+
+          chmod 0755 work/mod/customize.sh work/mod/apply_audio.sh work/mod/action.sh work/mod/service.sh work/mod/uninstall.sh
+          for s in work/mod/customize.sh work/mod/apply_audio.sh work/mod/action.sh work/mod/service.sh work/mod/uninstall.sh; do
+            sh -n "$s"
+          done
+
+          # 单元测试 customize.sh 中提取的 RX_FIR 还原 awk 逻辑
+          python3 - << 'PY'
+          import re, subprocess, tempfile, xml.etree.ElementTree as ET
+
+          with open("work/mod/customize.sh", "r", encoding="utf-8") as f:
+              text = f.read()
+          m = re.search(r"# --- FIR_RESTORE_AWK_BEGIN ---\n(.*?)\n# --- FIR_RESTORE_AWK_END ---", text, re.S)
+          assert m, "AWK block marker not found"
+          awk_snippet = m.group(1)
+          awk_match = re.search(r"awk '(.*?)' \"\$VAR/mixer_stock\.xml\"", awk_snippet, re.S)
+          assert awk_match, "AWK body not found"
+          awk_prog = awk_match.group(1)
+
+          stock_xml = """<mixer>
+            <path name="headphones">
+              <ctl name="RX_HPH_PWR_MODE" value="ULP" />
+            </path>
+            <path name="headphones-hifi-filter">
+              <path name="headphones" />
+              <ctl name="RX_FIR Filter" value="ON" />
+            </path>
+          </mixer>
+          """
+          mod_removed = """<mixer>
+            <path name="headphones">
+              <ctl name="RX_HPH_PWR_MODE" value="LOHIFI" />
+            </path>
+            <path name="headphones-hifi-filter">
+              <path name="headphones" />
+            </path>
+          </mixer>
+          """
+          mod_off = """<mixer>
+            <path name="headphones">
+              <ctl name="RX_HPH_PWR_MODE" value="LOHIFI" />
+            </path>
+            <path name="headphones-hifi-filter">
+              <path name="headphones" />
+              <ctl name="RX_FIR Filter" value="OFF" />
+            </path>
+          </mixer>
+          """
+
+          with tempfile.TemporaryDirectory() as td:
+              sp = f"{td}/stock.xml"
+              with open(sp, "w") as f: f.write(stock_xml)
+              for label, content in [("removed", mod_removed), ("off", mod_off)]:
+                  mp = f"{td}/{label}.xml"
+                  with open(mp, "w") as f: f.write(content)
+                  res = subprocess.run(["awk", awk_prog, sp, mp], capture_output=True, text=True, check=True)
+                  root = ET.fromstring(res.stdout)
+                  hifi = root.find("./path[@name='headphones-hifi-filter']")
+                  firs = [c.attrib.get("value") for c in hifi.findall("ctl") if "fir" in c.attrib.get("name", "").lower()]
+                  assert firs == ["ON"], f"{label} test failed: {firs}\n{res.stdout}"
+                  print(f"AWK FIR restore test OK ({label})")
+          PY
+
+          (cd work/mod && zip -r ../../dist/x1v-audio-only.zip module.prop system.prop config.conf customize.sh apply_audio.sh action.sh service.sh uninstall.sh variants)
+
+          echo "=== Final Archive Contents ==="
+          unzip -l dist/x1v-audio-only.zip
+          unzip -l dist/x1v-audio-only.zip | awk '{print $4}' | grep -qx 'module.prop'
+          for bad in zygisk isp overlay camera sepolicy.rule post-fs-data.sh; do
+            if unzip -l dist/x1v-audio-only.zip | grep -q "$bad"; then
+              echo "ERROR: unexpected entry matching $bad"
+              exit 1
+            fi
+          done
+          ls -lh dist/
+
+      - name: Upload Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: UNZIP-FIRST-x1v-audio-only
+          path: dist/*
